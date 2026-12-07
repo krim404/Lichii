@@ -1129,6 +1129,11 @@ enum class RuntimeBuild : size_t {
     Prebuild, ///< Graphics, from the background prebuild while queued (built here) or building
 };
 
+/// The class of a graphics pipeline translated (or built from reused shaders) at run time
+RuntimeBuild GraphicsRuntimeBuild(bool evicted, bool recorded) {
+    return evicted ? RuntimeBuild::Evicted : recorded ? RuntimeBuild::Recorded : RuntimeBuild::New;
+}
+
 void ReportRuntimePipeline(RuntimeBuild kind, std::chrono::steady_clock::duration elapsed,
                            std::string_view shaders = {},
                            std::chrono::nanoseconds translation_wait = {},
@@ -2688,49 +2693,43 @@ void LogSkippedPipelineLookup(bool mesh) {
 
 GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
     namespace StutterTrace = VideoCommon::StutterTrace;
-    const auto [pair, is_new]{graphics_cache.try_emplace(graphics_key)};
-    auto& pipeline{pair->second};
-    if (is_new) {
-        const bool skip_mesh = scheduled_prebuild && SkipPendingMeshDraw();
-        if (skip_mesh) {
-            auto prebuilt = scheduled_prebuild->TryTakeReady(graphics_key);
-            if (!prebuilt) {
-                graphics_cache.erase(pair);
-                LogSkippedPipelineLookup(true);
+    if (num_translated.load(std::memory_order_acquire) != 0) {
+        AdoptTranslatedGraphicsPipelines();
+    }
+    auto it{graphics_cache.find(graphics_key)};
+    if (it == graphics_cache.end()) {
+        if (const auto in_flight{translating_graphics.find(graphics_key)};
+            in_flight != translating_graphics.end()) {
+            // Its translation is still running as a shader job.
+            if (!WaitForGraphicsTranslation(in_flight->second)) {
                 return nullptr;
             }
-            pipeline = std::move(*prebuilt);
+            it = graphics_cache.find(graphics_key);
         }
-        ReportNewPipelineKey(graphics_key);
-        if (scheduled_prebuild && !skip_mesh) {
-            std::optional<std::chrono::steady_clock::duration> waited;
-            pipeline = scheduled_prebuild->Take(graphics_key, &waited);
-            if (waited) {
-                ReportRuntimePipeline(RuntimeBuild::Prebuild, *waited);
+        // Not in flight, or its translation was left to the GPU thread.
+        if (it == graphics_cache.end()) {
+            std::optional<std::unique_ptr<GraphicsPipeline>> prebuilt;
+            if (scheduled_prebuild && SkipPendingMeshDraw()) {
+                prebuilt = scheduled_prebuild->TryTakeReady(graphics_key);
+                if (!prebuilt) {
+                    LogSkippedPipelineLookup(true);
+                    return nullptr;
+                }
+            }
+            std::unique_ptr<GraphicsPipeline> new_pipeline{
+                NewGraphicsPipeline(std::move(prebuilt))};
+            if (!new_pipeline && translating_graphics.contains(graphics_key)) {
+                return nullptr;
+            }
+            it = graphics_cache.find(graphics_key);
+            if (it == graphics_cache.end()) {
+                it = graphics_cache.emplace(graphics_key, std::move(new_pipeline)).first;
             }
         }
-        if (StutterTrace::Enabled()) {
-            StutterTrace::CountLookup(pipeline ? StutterTrace::Lookup::GraphicsBackground
-                                      : disk_pipelines.contains(graphics_key.Hash())
-                                          ? StutterTrace::Lookup::GraphicsRecorded
-                                          : StutterTrace::Lookup::GraphicsNew);
-        }
-        if (!pipeline) {
-            const auto keep = evicted_pointer_slots.Take(graphics_key.Hash());
-            const bool evicted = evicted_hashes.erase(graphics_key.Hash()) != 0;
-            if (auto kept = kept_stages.Take(graphics_key)) {
-                const auto begin = std::chrono::steady_clock::now();
-                pipeline = RebuildGraphicsPipeline(std::move(*kept));
-                ReportRuntimePipeline(RuntimeBuild::Kept, std::chrono::steady_clock::now() - begin);
-                ++rebuilt_from_kept;
-            } else {
-                translated_again += evicted ? 1 : 0;
-                pipeline = CreateGraphicsPipeline(keep ? &*keep : nullptr, evicted);
-            }
-        }
-    } else if (StutterTrace::Enabled() && pipeline && !pipeline->WasUsed()) {
+    } else if (StutterTrace::Enabled() && it->second && !it->second->WasUsed()) {
         StutterTrace::CountLookup(StutterTrace::Lookup::GraphicsPrebuilt);
     }
+    auto& pipeline{it->second};
     if (!pipeline) {
         return nullptr;
     }
@@ -2747,8 +2746,66 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
     return BuiltPipeline(current_pipeline);
 }
 
+std::unique_ptr<GraphicsPipeline> PipelineCache::NewGraphicsPipeline(
+    std::optional<std::unique_ptr<GraphicsPipeline>> prebuilt) {
+    namespace StutterTrace = VideoCommon::StutterTrace;
+    ReportNewPipelineKey(graphics_key);
+    std::unique_ptr<GraphicsPipeline> pipeline;
+    if (prebuilt) {
+        pipeline = std::move(*prebuilt);
+    } else if (scheduled_prebuild) {
+        std::optional<std::chrono::steady_clock::duration> waited;
+        pipeline = scheduled_prebuild->Take(graphics_key, &waited);
+        if (waited) {
+            ReportRuntimePipeline(RuntimeBuild::Prebuild, *waited);
+        }
+    }
+    if (StutterTrace::Enabled()) {
+        StutterTrace::CountLookup(pipeline ? StutterTrace::Lookup::GraphicsBackground
+                                  : disk_pipelines.contains(graphics_key.Hash())
+                                      ? StutterTrace::Lookup::GraphicsRecorded
+                                      : StutterTrace::Lookup::GraphicsNew);
+    }
+    if (pipeline) {
+        return pipeline;
+    }
+    const auto keep = evicted_pointer_slots.Take(graphics_key.Hash());
+    const bool evicted = evicted_hashes.erase(graphics_key.Hash()) != 0;
+    if (auto kept = kept_stages.Take(graphics_key)) {
+        const auto begin = std::chrono::steady_clock::now();
+        pipeline = RebuildGraphicsPipeline(std::move(*kept));
+        ReportRuntimePipeline(RuntimeBuild::Kept, std::chrono::steady_clock::now() - begin);
+        ++rebuilt_from_kept;
+        return pipeline;
+    }
+    translated_again += evicted ? 1 : 0;
+    if (!keep && CanTranslateAsynchronously()) {
+        GraphicsEnvironments environments;
+        GetGraphicsEnvironments(environments, graphics_key.unique_hashes);
+        pipeline = CreateGraphicsPipelineFromReusedShaders(environments, evicted);
+        if (pipeline) {
+            return pipeline;
+        }
+        // Snapshots of queued translations count against queued_ir, as IR waiting for its
+        // SPIR-V does; past it the pipeline is translated here.
+        const std::optional<u64> snapshot_bytes{DetachGraphicsEnvironments(environments.envs)};
+        if (auto reservation = snapshot_bytes ? queued_ir.TryReserve(*snapshot_bytes) : nullptr) {
+            if (!QueueGraphicsTranslation(std::move(environments.envs), *snapshot_bytes,
+                                          std::move(reservation)) ||
+                graphics_cache.contains(graphics_key)) {
+                return nullptr;
+            }
+        }
+        return CreateGraphicsPipeline(nullptr, evicted);
+    }
+    return CreateGraphicsPipeline(keep ? &*keep : nullptr, evicted);
+}
+
 void PipelineCache::TickFrame() {
     ++frame_count;
+    if (num_translated.load(std::memory_order_acquire) != 0) {
+        AdoptTranslatedGraphicsPipelines();
+    }
     native_wait_budget_us =
         static_cast<s64>(Settings::values.native_pipeline_wait_ms.GetValue()) * 1000;
     while (!evicted_pipelines.empty() && scheduler.IsFree(evicted_pipelines.front().first)) {
@@ -2902,42 +2959,11 @@ bool PipelineCache::SkipPendingMeshDraw() const {
            maxwell3d->GetNativeMacroEngine().native_turing && maxwell3d->regs.IsMeshEnabled();
 }
 
-/// Returns `pipeline` when it is built or the current draw must wait for it, and nullptr when the
-/// draw may be skipped while it builds. Each nullptr returned for an unbuilt pipeline is counted
-/// for the log.
-GraphicsPipeline* PipelineCache::BuiltPipeline(GraphicsPipeline* pipeline) noexcept {
-    if (pipeline->IsBuilt()) {
-        return pipeline;
-    }
-    if (!use_asynchronous_shaders) {
-        return pipeline;
-    }
-    if (SkipPendingMeshDraw()) {
-        LogSkippedPipelineLookup(true);
-        return nullptr;
-    }
+PipelineCache::PendingDrawPolicy PipelineCache::CurrentPendingDrawPolicy() const {
     const auto& draw_state = maxwell3d->draw_manager.draw_state;
     const bool native = maxwell3d->GetNativeMacroEngine().native_turing;
     const NativePendingMode mode = native ? NativeMode() : NativePendingMode::Wait;
     const auto& regs = maxwell3d->regs;
-    const bool mesh = regs.IsMeshEnabled();
-    if (native && mesh && mode != NativePendingMode::Wait) {
-        const bool emulated_mesh = pipeline->IsEmulatedMesh();
-        const bool writes_storage = pipeline->WritesStorage();
-        const bool counts_samples = regs.zpass_pixel_count_enable != 0;
-        if (!NativeMeshAllowsSkip(emulated_mesh, writes_storage, counts_samples)) {
-            if (!emulated_mesh) {
-                static std::atomic<u32> logged{};
-                if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-                    LOG_INFO(Render_Vulkan,
-                             "Mesh pipeline {:016x} is still building and {}: its draw waits",
-                             pipeline->Key().Hash(),
-                             writes_storage ? "writes storage" : "the Z-pass counter is on");
-                }
-            }
-            return pipeline;
-        }
-    }
     // A native draw counts as depth-tested only when every render target it writes color into
     // was first written in an earlier frame, which the title redraws every frame: Mario Kart World
     // bakes terrain once with depth-tested draws (b7980efd7), and a bound depth buffer alone
@@ -2973,9 +2999,47 @@ GraphicsPipeline* PipelineCache::BuiltPipeline(GraphicsPipeline* pipeline) noexc
     const bool can_discard = CanDiscardPendingDraw(
         native, depth_tested, draw_state.draw_element_count, draw_state.draw_element_count,
         native && mode != NativePendingMode::Wait);
-    bool discard = can_discard;
-    if (native) {
-        switch (DecideNativePending(mode, can_discard, native_wait_budget_us)) {
+    return {.native = native,
+            .mode = mode,
+            .mesh = regs.IsMeshEnabled(),
+            .can_discard = can_discard};
+}
+
+/// Returns `pipeline` when it is built or the current draw must wait for it, and nullptr when the
+/// draw may be skipped while it builds. Each nullptr returned for an unbuilt pipeline is counted
+/// for the log.
+GraphicsPipeline* PipelineCache::BuiltPipeline(GraphicsPipeline* pipeline) noexcept {
+    if (pipeline->IsBuilt()) {
+        return pipeline;
+    }
+    if (!use_asynchronous_shaders) {
+        return pipeline;
+    }
+    if (SkipPendingMeshDraw()) {
+        LogSkippedPipelineLookup(true);
+        return nullptr;
+    }
+    const PendingDrawPolicy policy{CurrentPendingDrawPolicy()};
+    if (policy.native && policy.mesh && policy.mode != NativePendingMode::Wait) {
+        const bool emulated_mesh = pipeline->IsEmulatedMesh();
+        const bool writes_storage = pipeline->WritesStorage();
+        const bool counts_samples = maxwell3d->regs.zpass_pixel_count_enable != 0;
+        if (!NativeMeshAllowsSkip(emulated_mesh, writes_storage, counts_samples)) {
+            if (!emulated_mesh) {
+                static std::atomic<u32> logged{};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+                    LOG_INFO(Render_Vulkan,
+                             "Mesh pipeline {:016x} is still building and {}: its draw waits",
+                             pipeline->Key().Hash(),
+                             writes_storage ? "writes storage" : "the Z-pass counter is on");
+                }
+            }
+            return pipeline;
+        }
+    }
+    bool discard = policy.can_discard;
+    if (policy.native) {
+        switch (DecideNativePending(policy.mode, policy.can_discard, native_wait_budget_us)) {
         case NativeDrawAction::Wait:
             discard = false;
             break;
@@ -2998,7 +3062,7 @@ GraphicsPipeline* PipelineCache::BuiltPipeline(GraphicsPipeline* pipeline) noexc
         }
     }
     if (discard) {
-        LogSkippedPipelineLookup(mesh);
+        LogSkippedPipelineLookup(policy.mesh);
         return nullptr;
     }
     return pipeline;
@@ -3073,7 +3137,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
     ShaderPools& pools, const GraphicsPipelineCacheKey& key,
     std::span<Shader::Environment* const> envs, PipelineStatistics* statistics,
     bool build_in_parallel, std::shared_ptr<ShaderPools> emit_pools,
-    ParallelTranslation* parallel) try {
+    ParallelTranslation* parallel, bool allow_translation) try {
     auto hash = key.Hash();
     LOG_DEBUG(Render_Vulkan, "{:#016x}", hash);
     const ShaderTranslationKey translation_key{MakeShaderTranslationKey(key, envs, device)};
@@ -3096,6 +3160,9 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             [reused] { return reused->Spirv(); });
         pipeline->SetMappedPointers(MappedPointers(key, envs));
         return pipeline;
+    }
+    if (!reused && !allow_translation) {
+        return nullptr;
     }
     // With reuse on, translation asks the environments through recorders: their answers tell
     // which later pipelines these shaders fit.
@@ -3696,6 +3763,15 @@ std::shared_ptr<const ReusableShaders> PipelineCache::FindReusableShaders(
 }
 
 namespace {
+/// Graphics pipelines translated as shader jobs since the last 10 s report (GPU thread).
+struct {
+    u32 queued{};
+    size_t copied_bytes{}; ///< Constant buffer contents copied to detach their environments.
+    u32 adopted{};
+    u32 timed_out{}; ///< Draws skipped because the translation outlasted the wait budget.
+    u32 on_gpu_thread{}; ///< Translations that needed more than the detached environments hold.
+} async_translations;
+
 constexpr std::array RuntimeBuildNames{
     "recorded but not built at boot",  "new",
     "translated again after eviction", "compute",
@@ -3783,9 +3859,15 @@ void ReportRuntimePipeline(RuntimeBuild kind, std::chrono::steady_clock::duratio
     LOG_INFO(Render_Vulkan,
              "Runtime pipelines in the last 10 s: {} built, {:.1f} ms on the GPU thread "
              "({:.1f} ms of it graphics SPIR-V), {:.1f} ms graphics SPIR-V on workers, "
-             "{:.1f} ms of draws held for unbuilt pipelines{}; by class: {}",
+             "{:.1f} ms of draws held for unbuilt pipelines{}; by class: {}; graphics "
+             "translations on workers: {} queued ({} KiB of state copied), {} adopted, {} past "
+             "the wait budget, {} left to the GPU thread",
              count, Ms(total), Ms(take(runtime_spirv_ns[0])), Ms(take(runtime_spirv_ns[1])),
-             Ms(GraphicsPipeline::TakeHoldTime()), v2, FormatRuntimeBuilds(builds.window));
+             Ms(GraphicsPipeline::TakeHoldTime()), v2, FormatRuntimeBuilds(builds.window),
+             async_translations.queued, async_translations.copied_bytes / 1024,
+             async_translations.adopted, async_translations.timed_out,
+             async_translations.on_gpu_thread);
+    async_translations = {};
     builds.window = {};
     builds.translation_wait = {};
     builds.stage_translation = {};
@@ -3862,10 +3944,8 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
     const VideoCommon::Nx2Profile::Scope profile_scope{
         VideoCommon::Nx2Profile::Zone::GraphicsPipelineMiss};
     const auto begin = std::chrono::steady_clock::now();
-    const RuntimeBuild kind = evicted ? RuntimeBuild::Evicted
-                              : disk_pipelines.contains(graphics_key.Hash())
-                                  ? RuntimeBuild::Recorded
-                                  : RuntimeBuild::New;
+    const RuntimeBuild kind =
+        GraphicsRuntimeBuild(evicted, disk_pipelines.contains(graphics_key.Hash()));
     std::optional<ParallelTranslation> parallel;
     const auto report = MakeRuntimePipelineReportGuard([&] {
         const auto elapsed = std::chrono::steady_clock::now() - begin;
@@ -3941,20 +4021,27 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
     ShaderPools& pools = emit_pools ? *emit_pools : main_pools;
     auto pipeline{CreateGraphicsPipeline(pools, graphics_key, environments.Span(), nullptr, true,
                                          std::move(emit_pools), parallel ? &*parallel : nullptr)};
-    if (!pipeline || pipeline_cache_filename.empty()) {
-        return pipeline;
+    if (pipeline) {
+        SerializeGraphicsPipeline(graphics_key, std::move(environments.envs));
+    }
+    return pipeline;
+}
+
+void PipelineCache::SerializeGraphicsPipeline(const GraphicsPipelineCacheKey& key,
+                                              GraphicsEnvironmentArray envs) {
+    if (pipeline_cache_filename.empty()) {
+        return;
     }
     const bool incomplete_record = [&] {
         std::scoped_lock lock{incomplete_prebuilds_mutex};
-        return incomplete_prebuilds.erase(graphics_key.Hash()) != 0;
+        return incomplete_prebuilds.erase(key.Hash()) != 0;
     }();
-    if (disk_pipelines.contains(graphics_key.Hash()) && !incomplete_record) {
+    if (!disk_pipelines.insert(key.Hash()).second && !incomplete_record) {
         // In the disk cache already, only not built at boot.
         QueueVulkanPipelineCacheFlush();
-        return pipeline;
+        return;
     }
-    disk_pipelines.insert(graphics_key.Hash());
-    serialization_thread.QueueWork([this, key = graphics_key, envs = std::move(environments.envs)] {
+    serialization_thread.QueueWork([this, key, envs = std::move(envs)] {
         boost::container::static_vector<const GenericEnvironment*, Maxwell::MaxShaderProgram>
             env_ptrs;
         for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
@@ -3971,7 +4058,182 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
         }
     });
     QueueVulkanPipelineCacheFlush();
+}
+
+// Asynchronous translation of native graphics pipelines. A new pipeline whose draw may be skipped
+// (CurrentPendingDrawPolicy) and whose programs are all lowered native code, so translation reads
+// no guest memory for instructions, is translated as a shader job from environments detached from
+// the 3D engine (GraphicsEnvironment::Detach). The draw waits for the translation within the
+// frame's native wait budget and is skipped past that; a later lookup adopts the pipeline, whose
+// build then runs as BuiltPipeline waits for it. Compute pipelines stay synchronous: a skipped
+// dispatch loses its outputs.
+bool PipelineCache::CanTranslateAsynchronously() const {
+    if (!use_asynchronous_shaders || synchronous_graphics.contains(graphics_key)) {
+        return false;
+    }
+    const PendingDrawPolicy policy{CurrentPendingDrawPolicy()};
+    // Whether a pending mesh draw may be skipped depends on its translated pipeline.
+    if (!policy.native || policy.mesh || policy.mode == NativePendingMode::Wait ||
+        !policy.can_discard) {
+        return false;
+    }
+    for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
+        if (graphics_key.unique_hashes[index] != 0 &&
+            (!shader_infos[index] || !shader_infos[index]->lowered_native)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipelineFromReusedShaders(
+    GraphicsEnvironments& environments, bool evicted) {
+    const auto begin = std::chrono::steady_clock::now();
+    main_pools.ReleaseContents();
+    auto pipeline{CreateGraphicsPipeline(main_pools, graphics_key, environments.Span(), nullptr,
+                                         true, nullptr, nullptr, false)};
+    if (!pipeline) {
+        return nullptr;
+    }
+    ReportRuntimePipeline(
+        GraphicsRuntimeBuild(evicted, disk_pipelines.contains(graphics_key.Hash())),
+        std::chrono::steady_clock::now() - begin,
+        fmt::format("pipeline={:016x} (reused shaders)", graphics_key.Hash()));
+    SerializeGraphicsPipeline(graphics_key, std::move(environments.envs));
     return pipeline;
+}
+
+std::optional<u64> PipelineCache::DetachGraphicsEnvironments(GraphicsEnvironmentArray& envs) {
+    std::shared_ptr<const std::vector<Tegra::Texture::TICEntry>> texture_pool;
+    u64 snapshot_bytes{};
+    for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
+        if (graphics_key.unique_hashes[index] == 0) {
+            continue;
+        }
+        if (!envs[index].Detach(texture_pool)) {
+            return std::nullopt;
+        }
+        snapshot_bytes += envs[index].SnapshotSizeBytes();
+    }
+    if (texture_pool) {
+        snapshot_bytes += texture_pool->size() * sizeof(Tegra::Texture::TICEntry);
+    }
+    async_translations.copied_bytes += snapshot_bytes;
+    return snapshot_bytes;
+}
+
+bool PipelineCache::QueueGraphicsTranslation(
+    GraphicsEnvironmentArray envs, u64 snapshot_bytes,
+    std::unique_ptr<QueuedIrBudget::Reservation> reservation) {
+    const VideoCommon::ShaderJobHandle job{shader_jobs->Submit({
+        .priority = VideoCommon::ShaderJobPriority::Soon,
+        .cpu_bytes = TranslationBytes(snapshot_bytes),
+        .cpu = [this, key = graphics_key, envs = std::move(envs),
+                reservation = std::move(reservation)](
+                   VideoCommon::ShaderJobContext& context) mutable
+        -> VideoCommon::ShaderDriverStage {
+            if (!context.StopRequested()) {
+                TranslateGraphicsPipeline(key, std::move(envs));
+            }
+            reservation.reset();
+            return {};
+        },
+    })};
+    translating_graphics.emplace(graphics_key, job);
+    ++async_translations.queued;
+    return WaitForGraphicsTranslation(job);
+}
+
+bool PipelineCache::WaitForGraphicsTranslation(VideoCommon::ShaderJobHandle job) {
+    const PendingDrawPolicy policy{CurrentPendingDrawPolicy()};
+    NativeDrawAction action{policy.can_discard ? NativeDrawAction::Skip : NativeDrawAction::Wait};
+    if (policy.native) {
+        action = DecideNativePending(policy.mode, policy.can_discard, native_wait_budget_us);
+    }
+    switch (action) {
+    case NativeDrawAction::Skip:
+        return false;
+    case NativeDrawAction::Wait:
+        shader_jobs->RunOrWait(job);
+        break;
+    case NativeDrawAction::WaitTimed: {
+        // No wait while more translations are pending than there are CPU workers.
+        if (translating_graphics.size() > GetTotalPipelineWorkers()) {
+            return false;
+        }
+        shader_jobs->Promote(job, VideoCommon::ShaderJobPriority::NeedNow);
+        const bool in_time = WaitWithinBudget(native_wait_budget_us, native_wait_used_us,
+                                              [&](std::chrono::microseconds timeout) {
+                                                  return job.WaitFor(timeout);
+                                              });
+        LogBoundedWaits();
+        if (!in_time) {
+            ++async_translations.timed_out;
+            return false;
+        }
+        break;
+    }
+    }
+    AdoptTranslatedGraphicsPipelines();
+    return true;
+}
+
+void PipelineCache::TranslateGraphicsPipeline(const GraphicsPipelineCacheKey& key,
+                                              GraphicsEnvironmentArray envs) {
+    boost::container::static_vector<Shader::Environment*, Maxwell::MaxShaderProgram> env_ptrs;
+    for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
+        if (key.unique_hashes[index] != 0) {
+            env_ptrs.push_back(&envs[index]);
+        }
+    }
+    // As for native programs on the GPU thread, the pipeline's job emits the SPIR-V.
+    std::shared_ptr<ShaderPools> emit_pools{TakeSparePools()};
+    ShaderPools& pools{*emit_pools};
+    std::unique_ptr<GraphicsPipeline> pipeline;
+    bool translate_on_gpu_thread{};
+    try {
+        pipeline = CreateGraphicsPipeline(pools, key, MakeSpan(env_ptrs), nullptr, true,
+                                          std::move(emit_pools));
+    } catch (const VideoCommon::DetachedEnvironmentMiss&) {
+        translate_on_gpu_thread = true;
+    } catch (const std::exception& exception) {
+        // Shader errors are handled inside; nothing else may fail the job unadopted.
+        LOG_ERROR(Render_Vulkan, "Graphics pipeline translation failed: {}", exception.what());
+    }
+    for (GraphicsEnvironment& env : envs) {
+        env.DropSnapshot();
+    }
+    std::scoped_lock lock{translated_mutex};
+    translated_graphics.push_back({
+        .key = key,
+        .pipeline = std::move(pipeline),
+        .envs = std::move(envs),
+        .translate_on_gpu_thread = translate_on_gpu_thread,
+    });
+    num_translated.store(translated_graphics.size(), std::memory_order_release);
+}
+
+void PipelineCache::AdoptTranslatedGraphicsPipelines() {
+    std::vector<TranslatedGraphicsPipeline> translated;
+    {
+        std::scoped_lock lock{translated_mutex};
+        translated.swap(translated_graphics);
+        num_translated.store(0, std::memory_order_relaxed);
+    }
+    for (TranslatedGraphicsPipeline& result : translated) {
+        translating_graphics.erase(result.key);
+        if (result.translate_on_gpu_thread) {
+            // The next lookup translates it on the GPU thread.
+            synchronous_graphics.insert(result.key);
+            ++async_translations.on_gpu_thread;
+            continue;
+        }
+        ++async_translations.adopted;
+        if (result.pipeline) {
+            SerializeGraphicsPipeline(result.key, std::move(result.envs));
+        }
+        graphics_cache.emplace(result.key, std::move(result.pipeline));
+    }
 }
 
 ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(const ComputePipelineCacheKey& key,
